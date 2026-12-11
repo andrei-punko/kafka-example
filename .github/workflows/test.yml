@@ -2,75 +2,120 @@ name: Test Kafka Configurations
 
 on:
   push:
-    branches: [ master ]
+    branches: [master]
   pull_request:
-    branches: [ master ]
+    branches: [master]
   workflow_dispatch:
-    inputs:
-      config:
-        description: 'Which configuration to test'
-        required: true
-        default: 'all'
-        type: choice
-        options:
-          - all
-          - single-node
-          - cluster
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test-single-node:
+  test:
+    name: ${{ matrix.topology }}
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && (github.event.inputs.config == 'all' || github.event.inputs.config == 'single-node') || github.event_name != 'workflow_dispatch'
-    steps:
-      - uses: actions/checkout@v3
-      
-      - name: Start single-node Kafka
-        run: |
-          cd single-node
-          docker compose up -d
-          sleep 30
-      
-      - name: Check if Kafka is running
-        run: |
-          cd single-node
-          docker compose ps
-          docker compose logs kafka
-      
-      - name: Check if topics are created
-        run: |
-          docker exec kafka kafka-topics --bootstrap-server localhost:9092 --list
-      
-      - name: Cleanup
-        if: always()
-        run: |
-          cd single-node
-          docker compose down
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - topology: single-node
+            broker: kafka
+            partitions: 1
+            rf: 1
+          - topology: cluster
+            broker: kafka1
+            partitions: 3
+            rf: 3
 
-  test-cluster:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && (github.event.inputs.config == 'all' || github.event.inputs.config == 'cluster') || github.event_name != 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v3
-      
-      - name: Start cluster Kafka
+      - uses: actions/checkout@v4
+
+      - name: Validate compose configuration
+        run: docker compose -f ${{ matrix.topology }}/compose.yaml config > /dev/null
+
+      - name: Pull images
         run: |
-          cd cluster
-          docker compose up -d
-          sleep 30
-      
-      - name: Check if Kafka cluster is running
+          set -euo pipefail
+          compose=(docker compose -f ${{ matrix.topology }}/compose.yaml)
+          for attempt in 1 2 3 4 5; do
+            if "${compose[@]}" pull; then
+              exit 0
+            fi
+            delay=$((attempt * 15))
+            echo "Image pull failed (attempt $attempt), retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
+          echo "Failed to pull images" >&2
+          exit 1
+
+      - name: Start Kafka
+        run: docker compose -f ${{ matrix.topology }}/compose.yaml up -d
+
+      - name: Wait for broker
         run: |
-          cd cluster
-          docker compose ps
-          docker compose logs kafka1
-          docker compose logs kafka2
-      
-      - name: Check if topics are created
+          set -euo pipefail
+          compose=(docker compose -f ${{ matrix.topology }}/compose.yaml)
+          for attempt in $(seq 1 60); do
+            container=$("${compose[@]}" ps -q ${{ matrix.broker }})
+            status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container")
+            echo "attempt $attempt: $status"
+            if [ "$status" = "healthy" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Broker did not become healthy" >&2
+          exit 1
+
+      - name: Wait for topic initialization
         run: |
-          docker exec kafka1 kafka-topics --bootstrap-server localhost:9092 --list
-      
+          set -euo pipefail
+          compose=(docker compose -f ${{ matrix.topology }}/compose.yaml)
+          init_id=$("${compose[@]}" ps -a -q kafka-init)
+          test -n "$init_id"
+          for attempt in $(seq 1 60); do
+            state=$(docker inspect -f '{{.State.Status}}' "$init_id")
+            echo "attempt $attempt: $state"
+            if [ "$state" = "exited" ]; then
+              exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$init_id")
+              if [ "$exit_code" != "0" ]; then
+                echo "kafka-init failed with exit code $exit_code" >&2
+                "${compose[@]}" logs kafka-init
+                exit 1
+              fi
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "kafka-init did not finish" >&2
+          "${compose[@]}" logs kafka-init
+          exit 1
+
+      - name: Verify topics
+        run: |
+          set -euo pipefail
+          describe=$(docker compose -f ${{ matrix.topology }}/compose.yaml \
+            exec -T ${{ matrix.broker }} \
+            kafka-topics --bootstrap-server localhost:9092 --describe)
+          for topic in users orders notifications; do
+            line=$(grep -E "^Topic: ${topic}\b" <<< "$describe" || true)
+            test -n "$line" || { echo "Topic $topic not found" >&2; exit 1; }
+            grep -qE "PartitionCount: ${{ matrix.partitions }}\b" <<< "$line" \
+              || { echo "Unexpected partition count: $line" >&2; exit 1; }
+            grep -qE "ReplicationFactor: ${{ matrix.rf }}\b" <<< "$line" \
+              || { echo "Unexpected replication factor: $line" >&2; exit 1; }
+            echo "OK: $line"
+          done
+
+      - name: Show logs
+        if: failure()
+        run: docker compose -f ${{ matrix.topology }}/compose.yaml logs --no-color
+
       - name: Cleanup
         if: always()
-        run: |
-          cd cluster
-          docker compose down 
+        run: docker compose -f ${{ matrix.topology }}/compose.yaml down -v
