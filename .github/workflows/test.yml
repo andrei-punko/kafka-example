@@ -33,7 +33,7 @@ jobs:
             rf: 3
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Validate compose configuration
         run: docker compose -f ${{ matrix.topology }}/compose.yaml config > /dev/null
