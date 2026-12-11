@@ -1,47 +1,32 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-echo "Waiting for Kafka to be ready..."
-sleep 30
+: "${KAFKA_BOOTSTRAP:?KAFKA_BOOTSTRAP is required}"
+PARTITIONS="${KAFKA_PARTITIONS:-1}"
+REPLICATION="${KAFKA_REPLICATION_FACTOR:-1}"
+TOPICS="${KAFKA_TOPICS:-users orders notifications}"
 
-# Создаем топики для однонодовой конфигурации
-if [ "$KAFKA_CLUSTER_TYPE" = "single" ]; then
-    kafka-topics --bootstrap-server kafka:9092 \
-        --create --if-not-exists \
-        --topic users \
-        --partitions 1 \
-        --replication-factor 1
+ready=false
+for attempt in $(seq 1 60); do
+    if kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" --list >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
+    echo "Waiting for Kafka at $KAFKA_BOOTSTRAP (attempt $attempt/60)..."
+    sleep 2
+done
 
-    kafka-topics --bootstrap-server kafka:9092 \
-        --create --if-not-exists \
-        --topic orders \
-        --partitions 1 \
-        --replication-factor 1
-
-    kafka-topics --bootstrap-server kafka:9092 \
-        --create --if-not-exists \
-        --topic notifications \
-        --partitions 1 \
-        --replication-factor 1
-
-# Создаем топики для кластерной конфигурации
-elif [ "$KAFKA_CLUSTER_TYPE" = "cluster" ]; then
-    kafka-topics --bootstrap-server kafka1:9092 \
-        --create --if-not-exists \
-        --topic users \
-        --partitions 2 \
-        --replication-factor 2
-
-    kafka-topics --bootstrap-server kafka1:9092 \
-        --create --if-not-exists \
-        --topic orders \
-        --partitions 2 \
-        --replication-factor 2
-
-    kafka-topics --bootstrap-server kafka1:9092 \
-        --create --if-not-exists \
-        --topic notifications \
-        --partitions 2 \
-        --replication-factor 2
+if [ "$ready" != "true" ]; then
+    echo "Kafka at $KAFKA_BOOTSTRAP is not reachable" >&2
+    exit 1
 fi
 
-echo "Default topics created!" 
+for topic in $TOPICS; do
+    kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" \
+        --create --if-not-exists \
+        --topic "$topic" \
+        --partitions "$PARTITIONS" \
+        --replication-factor "$REPLICATION"
+done
+
+echo "Default topics created: $TOPICS"

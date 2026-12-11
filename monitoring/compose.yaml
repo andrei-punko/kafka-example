@@ -1,0 +1,44 @@
+# Optional monitoring stack. Enabled with the "monitoring" profile:
+#   docker compose -f single-node/compose.yaml --profile monitoring up
+#
+# Kafka bootstrap is the network alias "kafka" exposed by every topology.
+services:
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.12.0
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    command: ["--kafka.server=kafka:9092"]
+    ports:
+      - "127.0.0.1:9308:9308"
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - kafka-exporter
+
+  grafana:
+    image: grafana/grafana:13.1.12
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  prometheus-data:
+  grafana-data:
