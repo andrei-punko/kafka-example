@@ -38,6 +38,21 @@ jobs:
       - name: Validate compose configuration
         run: docker compose -f ${{ matrix.topology }}/compose.yaml config > /dev/null
 
+      - name: Pull images
+        run: |
+          set -euo pipefail
+          compose=(docker compose -f ${{ matrix.topology }}/compose.yaml)
+          for attempt in 1 2 3 4 5; do
+            if "${compose[@]}" pull; then
+              exit 0
+            fi
+            delay=$((attempt * 15))
+            echo "Image pull failed (attempt $attempt), retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
+          echo "Failed to pull images" >&2
+          exit 1
+
       - name: Start Kafka
         run: docker compose -f ${{ matrix.topology }}/compose.yaml up -d
 
